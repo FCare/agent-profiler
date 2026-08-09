@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 
 import aiohttp
 import httpx
@@ -813,26 +814,17 @@ async def on_discussion(username: str, topic: str, payload, nexus, profile_topic
     logger.info(f"[{username}] Discussion reçue ({len(payload)} messages)")
 
     auth_headers = await _mnemonic_auth_headers()
-    sessions_url = f"{MNEMONIC_URL}/users/{username}/sessions"
-    logger.info(f"[{username}] POST {sessions_url}")
 
     normalized = _normalize_messages(payload)
     if not normalized:
         logger.info(f"[{username}] Aucun message texte après normalisation, skip")
         return
 
-    try:
-        async with aiohttp.ClientSession(headers=auth_headers) as http:
-            resp = await http.post(
-                sessions_url,
-                json={"messages": normalized},
-            )
-            resp.raise_for_status()
-            session_id = (await resp.json())["session_id"]
-        logger.info(f"[{username}] Session {session_id} stockée dans mnemonic")
-    except Exception as e:
-        logger.error(f"[{username}] Échec stockage session dans mnemonic: {e}")
-        return
+    # Identifiant local groupant les faits extraits de cette discussion (pour la
+    # consolidation d'habitudes) — la transcription elle-même n'est jamais
+    # envoyée à mnemonic ni stockée nulle part, seuls les faits qui en sont
+    # extraits le sont.
+    session_id = str(uuid.uuid4())
 
     known_types = await _fetch_known_types(username, auth_headers)
     logger.info(f"[{username}] Types connus: {known_types}")
@@ -1140,8 +1132,9 @@ async def on_user_connected(topic: str, payload):
                 await nexus.publish(delete_results_topic, {"query": query, "deleted_count": 0, "deleted": []})
                 return
 
-            # 4. Delete only the filtered facts, collecting associated session_ids
-            session_ids_to_delete = set()
+            # 4. Delete only the filtered facts (pas de session associée à
+            # nettoyer : mnemonic ne stocke plus de transcription, session_id
+            # n'est qu'une étiquette locale de regroupement)
             async with aiohttp.ClientSession(headers=await _mnemonic_auth_headers()) as http:
                 for fact_id in ids_to_delete:
                     try:
@@ -1150,22 +1143,9 @@ async def on_user_connected(topic: str, payload):
                         fact = next((f for f in candidates if f["id"] == fact_id), {})
                         label = f"{fact.get('type')}: {fact.get('value')}"
                         deleted_labels.append(label)
-                        if fact.get("session_id"):
-                            session_ids_to_delete.add(fact["session_id"])
                         logger.info(f"[{username}] Fait supprimé: {fact_id} ({label})")
                     except Exception as e:
                         logger.error(f"[{username}] Échec suppression {fact_id}: {e}")
-
-            # 5. Delete associated sessions
-            if session_ids_to_delete:
-                async with aiohttp.ClientSession(headers=await _mnemonic_auth_headers()) as http:
-                    for mnemonic_sid in session_ids_to_delete:
-                        try:
-                            resp = await http.delete(f"{MNEMONIC_URL}/users/{username}/sessions/{mnemonic_sid}")
-                            resp.raise_for_status()
-                            logger.info(f"[{username}] Session supprimée: {mnemonic_sid}")
-                        except Exception as e:
-                            logger.error(f"[{username}] Échec suppression session {mnemonic_sid}: {e}")
 
         await nexus.publish(
             delete_results_topic,
